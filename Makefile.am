@@ -1,5 +1,5 @@
-bin_PROGRAMS = cmatrix
-cmatrix_SOURCES = cmatrix.c
+bin_PROGRAMS = nnmatrix
+nnmatrix_SOURCES = cmatrix.c
 
 man_MANS = cmatrix.1
 
