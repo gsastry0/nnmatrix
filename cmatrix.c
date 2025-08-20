@@ -93,6 +93,15 @@ int *updates = NULL; /* What does this do again? */
 volatile sig_atomic_t signal_status = 0; /* Indicates a caught signal */
 #endif
 
+/* Neural network weights variables */
+float *nn_weights = NULL;
+int weights_count = 0;
+int weight_index = 0;
+int weights_mode = 0;
+char *weights_file = NULL;
+int streaming_mode = 0;
+FILE *weights_stream = NULL;
+
 int va_system(char *str, ...) {
 
     va_list ap;
@@ -118,6 +127,16 @@ void finish(void) {
         va_system("setfont");
 #endif
     }
+    
+    /* Cleanup streaming resources */
+    if (streaming_mode && weights_stream) {
+        fclose(weights_stream);
+        if (weights_file) {
+            unlink(weights_file); /* Remove named pipe */
+            free(weights_file);
+        }
+    }
+    
     exit(0);
 }
 
@@ -140,6 +159,15 @@ void c_die(char *msg, ...) {
 #endif
     }
 
+    /* Cleanup streaming resources */
+    if (streaming_mode && weights_stream) {
+        fclose(weights_stream);
+        if (weights_file) {
+            unlink(weights_file); /* Remove named pipe */
+            free(weights_file);
+        }
+    }
+
     va_start(ap, msg);
     vfprintf(stderr, msg, ap);
     va_end(ap);
@@ -147,7 +175,7 @@ void c_die(char *msg, ...) {
 }
 
 void usage(void) {
-    printf(" Usage: cmatrix -[abBcfhlsmVxk] [-u delay] [-C color] [-t tty] [-M message]\n");
+    printf(" Usage: cmatrix -[abBcfhlsmVxkw] [-u delay] [-C color] [-t tty] [-M message] [-w weights_file]\n");
     printf(" -a: Asynchronous scroll\n");
     printf(" -b: Bold characters on\n");
     printf(" -B: All bold characters (overrides -b)\n");
@@ -168,6 +196,7 @@ void usage(void) {
     printf(" -m: lambda mode\n");
     printf(" -k: Characters change while scrolling. (Works without -o opt.)\n");
     printf(" -t [tty]: Set tty to use\n");
+    printf(" -w [weights_file]: Use neural network weights from file instead of random characters\n");
 }
 
 void version(void) {
@@ -187,6 +216,170 @@ void *nmalloc(size_t howmuch) {
     }
 
     return r;
+}
+
+/* Check if weights argument is a file or model name */
+int is_model_name(const char *arg) {
+    /* If it ends with .txt or .weights, treat as file */
+    int len = strlen(arg);
+    if (len > 4 && (strcmp(arg + len - 4, ".txt") == 0 || strcmp(arg + len - 8, ".weights") == 0)) {
+        return 0;
+    }
+    /* If it contains '/' or exists as file, treat as file */
+    if (strchr(arg, '/') != NULL) {
+        return 0;
+    }
+    struct stat st;
+    if (stat(arg, &st) == 0) {
+        return 0; /* File exists */
+    }
+    /* Otherwise assume it's a model name */
+    return 1;
+}
+
+/* Start streaming weights from model */
+int start_weight_stream(const char *model_name) {
+    char pipe_path[256];
+    char command[512];
+    
+    /* Create unique pipe path */
+    snprintf(pipe_path, sizeof(pipe_path), "/tmp/cmatrix_weights_%d", getpid());
+    
+    /* Create named pipe */
+    if (mkfifo(pipe_path, 0600) != 0) {
+        fprintf(stderr, "Error creating pipe: %s\n", strerror(errno));
+        return -1;
+    }
+    
+    /* Build command to extract weights */
+    snprintf(command, sizeof(command), "./extract_weights.py '%s' > '%s' &", model_name, pipe_path);
+    
+    fprintf(stderr, "Starting weight extraction for model: %s\n", model_name);
+    
+    /* Start weight extraction in background */
+    if (system(command) != 0) {
+        fprintf(stderr, "Error starting weight extraction for model: %s\n", model_name);
+        unlink(pipe_path);
+        return -1;
+    }
+    
+    /* Open pipe for reading */
+    weights_stream = fopen(pipe_path, "r");
+    if (!weights_stream) {
+        fprintf(stderr, "Error opening weight stream: %s\n", strerror(errno));
+        unlink(pipe_path);
+        return -1;
+    }
+    
+    /* Save pipe path for cleanup */
+    weights_file = strdup(pipe_path);
+    streaming_mode = 1;
+    return 0;
+}
+
+/* Load neural network weights from file */
+int load_nn_weights(const char *filename) {
+    FILE *file = fopen(filename, "r");
+    if (!file) {
+        fprintf(stderr, "Error: Cannot open weights file '%s'\n", filename);
+        return -1;
+    }
+    
+    /* Count lines/weights first */
+    char line[256];
+    weights_count = 0;
+    while (fgets(line, sizeof(line), file)) {
+        if (line[0] != '#' && strlen(line) > 1) {
+            weights_count++;
+        }
+    }
+    
+    if (weights_count == 0) {
+        fprintf(stderr, "Error: No weights found in file '%s'\n", filename);
+        fclose(file);
+        return -1;
+    }
+    
+    /* Allocate memory for weights */
+    nn_weights = nmalloc(sizeof(float) * weights_count);
+    
+    /* Read weights and find min/max */
+    rewind(file);
+    int i = 0;
+    float min_weight = 0, max_weight = 0;
+    while (fgets(line, sizeof(line), file) && i < weights_count) {
+        if (line[0] != '#' && strlen(line) > 1) {
+            nn_weights[i] = atof(line);
+            if (i == 0) {
+                min_weight = max_weight = nn_weights[i];
+            } else {
+                if (nn_weights[i] < min_weight) min_weight = nn_weights[i];
+                if (nn_weights[i] > max_weight) max_weight = nn_weights[i];
+            }
+            i++;
+        }
+    }
+    
+    /* Keep original weights for character mapping */
+    /* No normalization needed since weight_to_char handles ranges directly */
+    
+    fclose(file);
+    weight_index = 0;
+    return 0;
+}
+
+/* Global buffer for weight string display */
+static char weight_str[8];
+static int weight_str_pos = 0;
+
+/* Convert neural network weight to displayable character */
+int weight_to_char() {
+    static float current_weight = 0.0;
+    
+    /* Handle streaming mode */
+    if (streaming_mode && weights_stream) {
+        char line[64];
+        if (weight_str_pos == 0) {
+            /* Read next weight from stream */
+            if (fgets(line, sizeof(line), weights_stream)) {
+                /* Skip comment lines */
+                if (line[0] == '#') {
+                    return weight_to_char(); /* Recursive call to get next */
+                }
+                current_weight = atof(line);
+                snprintf(weight_str, sizeof(weight_str), "%+.2f", current_weight);
+            } else {
+                /* End of stream, restart from beginning */
+                fclose(weights_stream);
+                weights_stream = fopen(weights_file, "r");
+                if (weights_stream) {
+                    return weight_to_char(); /* Try again */
+                } else {
+                    return (int) rand() % 94 + 33; /* Fallback */
+                }
+            }
+        }
+    } else if (!nn_weights || weights_count == 0) {
+        return (int) rand() % 94 + 33; /* fallback to random */
+    } else {
+        /* File mode - get current weight */
+        if (weight_str_pos == 0) {
+            current_weight = nn_weights[weight_index % weights_count];
+            snprintf(weight_str, sizeof(weight_str), "%+.2f", current_weight);
+            weight_index++;
+        }
+    }
+    
+    char c = weight_str[weight_str_pos];
+    weight_str_pos++;
+    
+    /* Reset position when we reach end of string or null terminator */
+    if (weight_str_pos >= strlen(weight_str) || c == '\0') {
+        weight_str_pos = 0;
+    }
+    
+    /* Return the character, or space if null */
+    return (c == '\0') ? ' ' : (int)c;
 }
 
 /* Initialize the global variables */
@@ -339,7 +532,7 @@ int main(int argc, char *argv[]) {
 
     /* Many thanks to morph- (morph@jmss.com) for this getopt patch */
     opterr = 0;
-    while ((optchr = getopt(argc, argv, "abBcfhlLnrosmxkVM:u:C:t:")) != EOF) {
+    while ((optchr = getopt(argc, argv, "abBcfhlLnrosmxkVM:u:C:t:w:")) != EOF) {
         switch (optchr) {
         case 's':
             screensaver = 1;
@@ -427,6 +620,10 @@ int main(int argc, char *argv[]) {
             break;
         case 't':
             tty = optarg;
+            break;
+        case 'w':
+            weights_file = optarg;
+            weights_mode = 1;
             break;
         }
     }
@@ -537,6 +734,21 @@ if (console) {
         highnum = 123;
     }
     randnum = highnum - randmin;
+
+    /* Load neural network weights if specified */
+    if (weights_mode && weights_file) {
+        if (is_model_name(weights_file)) {
+            /* Streaming mode - extract weights from model */
+            if (start_weight_stream(weights_file) != 0) {
+                c_die("Failed to start weight stream for model: %s\n", weights_file);
+            }
+        } else {
+            /* File mode - load from existing file */
+            if (load_nn_weights(weights_file) != 0) {
+                c_die("Failed to load weights file: %s\n", weights_file);
+            }
+        }
+    }
 
     var_init();
 
@@ -682,14 +894,14 @@ if (console) {
                             if (((int) rand() % 3) == 1) {
                                 matrix[0][j].val = 0;
                             } else {
-                                matrix[0][j].val = (int) rand() % randnum + randmin;
+                                matrix[0][j].val = weights_mode ? weight_to_char() : (int) rand() % randnum + randmin;
                             }
                             spaces[j] = (int) rand() % LINES + 1;
                         }
                     } else if (random > highnum && matrix[1][j].val != 1) {
                         matrix[0][j].val = ' ';
                     } else {
-                        matrix[0][j].val = (int) rand() % randnum + randmin;
+                        matrix[0][j].val = weights_mode ? weight_to_char() : (int) rand() % randnum + randmin;
                     }
 
                 } else { /* New style scrolling (default) */
@@ -699,7 +911,7 @@ if (console) {
                     } else if (matrix[0][j].val == -1
                         && matrix[1][j].val == ' ') {
                         length[j] = (int) rand() % (LINES - 3) + 3;
-                        matrix[0][j].val = (int) rand() % randnum + randmin;
+                        matrix[0][j].val = weights_mode ? weight_to_char() : (int) rand() % randnum + randmin;
 
                         spaces[j] = (int) rand() % LINES + 1;
                     }
@@ -726,7 +938,7 @@ if (console) {
                             matrix[i][j].is_head = false;
                             if (changes) {
                                 if (rand() % 8 == 0)
-                                    matrix[i][j].val = (int) rand() % randnum + randmin;
+                                    matrix[i][j].val = weights_mode ? weight_to_char() : (int) rand() % randnum + randmin;
                             }
                             i++;
                             y++;
@@ -737,7 +949,7 @@ if (console) {
                             continue;
                         }
 
-                        matrix[i][j].val = (int) rand() % randnum + randmin;
+                        matrix[i][j].val = weights_mode ? weight_to_char() : (int) rand() % randnum + randmin;
                         matrix[i][j].is_head = true;
 
                         /* If we're at the top of the column and it's reached its
